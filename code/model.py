@@ -1,4 +1,6 @@
 """Residual policy / value network and device helpers."""
+import contextlib
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -7,8 +9,12 @@ import torch.nn.functional as F
 from config import ModelConfig, DeviceConfig
 
 
-def get_device(cfg: DeviceConfig) -> torch.device:
-    torch.set_num_threads(cfg.torch_threads)
+def get_device(cfg: DeviceConfig, threads: int = None) -> torch.device:
+    torch.set_num_threads(threads or cfg.torch_threads)
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = cfg.tf32
+        torch.backends.cudnn.deterministic = cfg.deterministic
+        torch.backends.cudnn.benchmark = not cfg.deterministic
     if cfg.device != "auto":
         return torch.device(cfg.device)
     candidates = []
@@ -27,6 +33,16 @@ def get_device(cfg: DeviceConfig) -> torch.device:
         except Exception as e:
             print(f"Device {name} failed smoke test ({e}); trying next")
     return torch.device("cpu")
+
+
+def autocast(device: torch.device, amp: str = "off"):
+    """bf16 autocast for forward passes when amp == "bf16" on a GPU (outputs are cast back to float by the
+    callers). Ignored on CPU, where bf16 is slower and its backward pass is unsupported on some CPUs."""
+    if amp not in ("off", "bf16"):
+        raise ValueError(f"unknown amp mode {amp!r}")
+    if amp == "off" or device.type == "cpu":
+        return contextlib.nullcontext()
+    return torch.autocast(device_type=device.type, dtype=torch.bfloat16)
 
 
 class ResBlock(nn.Module):
@@ -71,9 +87,10 @@ class ChessNet(nn.Module):
 class Evaluator:
     """Batched inference wrapper: planes -> (policy logits, values) as numpy."""
 
-    def __init__(self, net: ChessNet, device: torch.device):
+    def __init__(self, net: ChessNet, device: torch.device, amp: str = "off"):
         self.net = net.to(device).eval()
         self.device = device
+        self.amp = amp
         self.n_calls = self.n_positions = 0   # throughput counters
 
     @torch.inference_mode()
@@ -84,7 +101,8 @@ class Evaluator:
         self.n_calls += 1
         self.n_positions += len(planes)
         x = torch.from_numpy(planes).to(self.device)
-        logits, value = self.net(x)
+        with autocast(self.device, self.amp):
+            logits, value = self.net(x)
         return logits.float().cpu().numpy(), value.float().cpu().numpy()
 
 

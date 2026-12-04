@@ -4,10 +4,17 @@ Gating (GateConfig): every `gate.every` iterations the training net plays the be
 in runs/<run_name>/best.pt only if it scores at least `gate.accept_score`. Training always updates the
 training net. Self-play uses the training net, or the best net with `gate.selfplay_best` (AlphaGo Zero).
 
+Optional, see config.py:
+    ParallelConfig       self-play and matches in worker processes (training/parallel.py)
+    TrainConfig.policy_loss  "ce" or "kl" policy loss
+    AnchorConfig         KL / value penalty towards the best net or the warm-start net
+    SupervisedMixConfig  warm-start positions mixed into every batch (training/supervised.py)
+
 Resumes automatically from runs/<run_name>/latest.pt and buffer.npz, which are always written together
 (with RNG states and the resignation calibration), so a resumed run continues where it was saved.
 If no checkpoint exists, starts from runs/<run_name>/warmstart.pt (if present).
-Logs: see training/logger.py (steps.jsonl, log.jsonl, eval.jsonl, tensorboard/).
+Logs: see training/logger.py (steps.jsonl, log.jsonl, eval.jsonl, tensorboard/); reproducibility records:
+see training/repro.py (config.json, run_info.jsonl).
 
 Usage:
     python train_selfplay.py
@@ -21,13 +28,16 @@ import numpy as np
 import torch
 
 from config import Config
-from evaluate import AgentPlayer, StockfishPlayer, elo_estimate, play_match, time_moves
+from evaluate import AgentPlayer, elo_estimate, time_moves
 from model import ChessNet, Evaluator, get_device, load_checkpoint, save_checkpoint
 from training.logger import RunLogger
-from training.losses import dense_policy_target, train_step
+from training.losses import train_step
+from training.parallel import WorkerPool, local_match, n_workers, weights_bytes
 from training.replay_buffer import ReplayBuffer
+from training.repro import record_start
 from training.resign import RESIGN_OFF, ResignCalibrator, trigger_level
 from training.selfplay import play_games
+from training.supervised import SupervisedData, mixed_batch
 
 
 def _atomic_save(path, write):
@@ -47,19 +57,54 @@ def lr_at(tc, step: int) -> float:
     return tc.lr * tc.lr_gamma ** sum(step >= m for m in tc.lr_milestones)
 
 
-def play_iteration(evaluator, cfg: Config, rng, calibrator):
-    """Plays batches of games until min_positions_per_iteration is reached (at least one batch)."""
-    samples, stats = [], []
+class Matches:
+    """Runs colour-paired matches in this process or on the worker pool. Players are specs
+    (training/parallel.make_player): nets are sent to workers as serialized weights."""
+
+    def __init__(self, cfg: Config, pool, device):
+        self.cfg, self.pool, self.device = cfg, pool, device
+
+    def net(self, net_or_path, sims):
+        if self.pool is not None and isinstance(net_or_path, ChessNet):
+            return ("net", weights_bytes(net_or_path), sims)
+        return ("net", net_or_path, sims)
+
+    @staticmethod
+    def stockfish(elo, move_time):
+        return ("stockfish", elo, move_time)
+
+    def __call__(self, spec1, spec2, n_games, seed):
+        """(w, d, l, (search sec, moves) of spec1, same of spec2) for spec1."""
+        if self.pool is None:
+            return local_match(self.cfg, spec1, spec2, n_games, seed, self.device)
+        return self.pool.match(spec1, spec2, n_games, seed)
+
+
+def play_iteration(evaluator, cfg: Config, rng, calibrator, pool=None, weights=None, iteration=0):
+    """Plays batches of games until min_positions_per_iteration is reached (at least one batch).
+    Returns (samples or None, stats, network calls, network positions)."""
+    samples, stats, calls, positions = [], [], 0, 0
+    batch = 0
     while True:
-        s, st = play_games(evaluator, cfg, cfg.selfplay.games_per_iteration, rng, calibrator.threshold)
-        stats += st
-        if s is not None:
-            samples.append(s)
+        if pool is None:
+            c0, p0 = evaluator.n_calls, evaluator.n_positions
+            s, st = play_games(evaluator, cfg, cfg.selfplay.games_per_iteration, rng, calibrator.threshold)
+            parts = [(s, st, evaluator.n_calls - c0, evaluator.n_positions - p0)]
+        else:
+            parts = pool.selfplay(weights, cfg.selfplay.games_per_iteration, [cfg.train.seed, iteration, batch],
+                                  calibrator.threshold)
+        for s, st, c, p in parts:
+            stats += st
+            calls += c
+            positions += p
+            if s is not None:
+                samples.append(s)
+        batch += 1
         if sum(len(x[3]) for x in samples) >= cfg.train.min_positions_per_iteration:
             break
     if not samples:
-        return None, stats
-    return tuple(np.concatenate([x[i] for x in samples]) for i in range(4)), stats
+        return None, stats, calls, positions
+    return tuple(np.concatenate([x[i] for x in samples]) for i in range(4)), stats, calls, positions
 
 
 def selfplay_metrics(stats, calibrator):
@@ -86,30 +131,27 @@ def selfplay_metrics(stats, calibrator):
     return m
 
 
-def evaluate_strength(cfg: Config, net, device, iteration, elo_state, run, rng, best_net=None):
+def evaluate_strength(cfg: Config, net, device, iteration, elo_state, run, matches: Matches, best_net=None):
     """Match vs Stockfish at the previous Elo estimate, match vs the previous snapshot, move timing.
 
     The Stockfish match rates `best_net` when given (gating on), otherwise the training net `net`.
     The snapshot match is always the training net against its own snapshot from `every` iterations earlier.
+    Seeds: [train.seed, iteration, 0] Stockfish match, [.., 2] snapshot match, [.., 3] timing positions.
     """
-    te = cfg.train_eval
+    te, seed = cfg.train_eval, cfg.train.seed
     lo_b, hi_b = te.elo_bounds
     opp = int(np.clip(elo_state["next_opponent"], lo_b, hi_b))
-    agent = AgentPlayer(cfg, net, te.sims, device)
-    rated = agent if best_net is None else AgentPlayer(cfg, best_net, te.sims, device)
+    rated = net if best_net is None else best_net
     t0 = time.time()
-    sf = StockfishPlayer(cfg, elo=opp, move_time=te.opponent_time)
-    try:
-        w, d, l = play_match(rated, sf, cfg, rng, te.n_games, verbose=False)
-    finally:
-        sf.close()
+    w, d, l, (a_sec, a_moves), (s_sec, s_moves) = matches(
+        matches.net(rated, te.sims), matches.stockfish(opp, te.opponent_time), te.n_games, [seed, iteration, 0])
     diff, lo, hi = elo_estimate(w, d, l)
     entry = {
         "iteration": iteration, "rated_net": "training" if best_net is None else "best",
         "opponent_elo": opp, "wins": w, "draws": d, "losses": l,
         "score": (w + 0.5 * d) / (w + d + l), "elo": opp + diff, "elo_lo": opp + lo, "elo_hi": opp + hi,
-        "timing/agent_sec_per_move_batched": rated.search_time / max(rated.n_moves, 1),
-        "timing/stockfish_sec_per_move": sf.search_time / max(sf.n_moves, 1),
+        "timing/agent_sec_per_move_batched": a_sec / max(a_moves, 1),
+        "timing/stockfish_sec_per_move": s_sec / max(s_moves, 1),
         "timing/sf_match_sec": time.time() - t0,
     }
     # The opponent follows the estimate, at most max_elo_step per evaluation.
@@ -119,25 +161,26 @@ def evaluate_strength(cfg: Config, net, device, iteration, elo_state, run, rng, 
     prev = run / "checkpoints" / f"iter_{iteration - te.every:05d}.pt"
     if te.match_games and prev.exists():
         t0 = time.time()
-        mw, md, ml = play_match(agent, AgentPlayer(cfg, prev, te.sims, device), cfg, rng, te.match_games,
-                                verbose=False)
+        mw, md, ml, *_ = matches(matches.net(net, te.sims), matches.net(prev, te.sims), te.match_games,
+                                 [seed, iteration, 2])
         entry |= {"match/vs_iteration": iteration - te.every, "match/wins": mw, "match/draws": md,
                   "match/losses": ml, "match/elo_diff": elo_estimate(mw, md, ml)[0],
                   "timing/match_sec": time.time() - t0}
 
-    boards = [b for _, b in zip(range(te.timing_positions), _timing_boards(rng))]
+    agent = AgentPlayer(cfg, net, te.sims, device)
+    boards = [b for _, b in zip(range(te.timing_positions), _timing_boards(np.random.default_rng([seed, iteration, 3])))]
     t_policy, t_search = time_moves(agent, boards, te.sims)
     entry |= {"timing/policy_sec_per_move": t_policy, "timing/search_sec_per_move": t_search}
     return entry
 
 
-def gate_match(cfg: Config, net, best_net, device, iteration, gate_state, rng):
+def gate_match(cfg: Config, net, best_net, iteration, gate_state, matches: Matches):
     """Training net vs best net. If the training net scores at least accept_score, its weights are copied
-    into best_net and gate_state records the promotion. Returns the log entry."""
+    into best_net and gate_state records the promotion. Returns the log entry. Seed [train.seed, iteration, 1]."""
     gc = cfg.gate
     t0 = time.time()
-    w, d, l = play_match(AgentPlayer(cfg, net, gc.sims, device), AgentPlayer(cfg, best_net, gc.sims, device),
-                         cfg, rng, gc.n_games, verbose=False)
+    w, d, l, *_ = matches(matches.net(net, gc.sims), matches.net(best_net, gc.sims), gc.n_games,
+                          [cfg.train.seed, iteration, 1])
     score = (w + 0.5 * d) / (w + d + l)
     promoted = score >= gc.accept_score
     entry = {"iteration": iteration, "vs_best_iteration": gate_state["best_iteration"],
@@ -163,6 +206,23 @@ def _timing_boards(rng):
             b.push(rng.choice(list(b.legal_moves)))
         if not b.is_game_over():
             yield b
+
+
+def make_anchor(cfg: Config, run, net, best_net, device):
+    """The anchor net of AnchorConfig (frozen, eval mode), or None."""
+    target = cfg.anchor.target
+    if target == "none":
+        return None
+    if target == "best":
+        if best_net is None:
+            raise ValueError("anchor.target = 'best' needs gating on (gate.every > 0)")
+        return best_net   # updated in place on promotion, so the anchor follows the best net
+    if target == "warmstart":
+        anchor = ChessNet(cfg.model).to(device)
+        load_checkpoint(run / "warmstart.pt", anchor, map_location=device)
+        anchor.requires_grad_(False)
+        return anchor.eval()
+    raise ValueError(f"unknown anchor.target {target!r}")
 
 
 def main(cfg: Config):
@@ -213,6 +273,13 @@ def main(cfg: Config):
     else:
         print("Starting from random weights")
 
+    sc = cfg.supervised
+    sup = SupervisedData(cfg) if max(sc.fraction, sc.final_fraction) > 0 else None
+    inputs = {"warmstart": run / "warmstart.pt"}
+    if sup is not None:
+        inputs["supervised_dataset"] = cfg.paths.warmstart_dataset
+    record_start(cfg, run, iteration, inputs)
+
     def save_best():
         # Rewritten on resume too, so best.pt always matches the state the run continues from.
         _atomic_save(run / "best.pt", lambda f: save_checkpoint(
@@ -222,18 +289,18 @@ def main(cfg: Config):
         if iteration == 0:
             best_net.load_state_dict(net.state_dict())
         save_best()
+    anchor_net = make_anchor(cfg, run, net, best_net, device)
 
     def checkpoint():
         extra = {"best": best_net.state_dict(), "gate": gate_state} if best_net is not None else {}
         _atomic_save(run / "latest.pt", lambda f: save_checkpoint(
             f, net, opt, iteration=iteration, global_step=global_step, elapsed_sec=time.time() - t_start,
-            rng=rng.bit_generator.state,
-            torch_rng=torch.get_rng_state(), resign=calibrator.state_dict(), elo=elo_state, **extra))
+            rng=rng.bit_generator.state, torch_rng=torch.get_rng_state(), resign=calibrator.state_dict(),
+            elo=elo_state, config=cfg.to_dict(), **extra))
         _atomic_save(run / "buffer.npz", buffer.save)
 
     def gate():
-        entry = gate_match(cfg, net, best_net, device, iteration, gate_state,
-                           np.random.default_rng([tc.seed, iteration, 1]))
+        entry = gate_match(cfg, net, best_net, iteration, gate_state, matches)
         logger.write("gate", iteration, entry)
         if entry["promoted"]:
             save_best()
@@ -242,10 +309,11 @@ def main(cfg: Config):
               + ("promoted" if entry["promoted"] else f"rejected (needs {cfg.gate.accept_score:.2f})"))
 
     def evaluate():
-        entry = evaluate_strength(cfg, net, device, iteration, elo_state, run,
-                                  np.random.default_rng([tc.seed, iteration]), best_net)
+        entry = evaluate_strength(cfg, net, device, iteration, elo_state, run, matches, best_net)
         if best_net is not None:
             entry["best_iteration"] = gate_state["best_iteration"]
+        if sup is not None:
+            entry |= sup.evaluate(net, device)   # training net vs held-out warm-start positions (drift)
         logger.write("eval", iteration, entry)
         print(f"[eval {iteration}] {entry['rated_net']} net elo {entry['elo']:.0f} [{entry['elo_lo']:.0f}, {entry['elo_hi']:.0f}] "
               f"vs SF {entry['opponent_elo']} W/D/L {entry['wins']}/{entry['draws']}/{entry['losses']}")
@@ -254,76 +322,94 @@ def main(cfg: Config):
     if cfg.gate.selfplay_best and best_net is None:
         raise ValueError("gate.selfplay_best needs gating on (gate.every > 0)")
     # best_net is updated in place on promotion, so this evaluator always plays the current best weights.
-    evaluator = Evaluator(best_net if cfg.gate.selfplay_best else net, device)
-    if iteration == 0:
-        save_checkpoint(run / "checkpoints" / "iter_00000.pt", net, iteration=0)
-        if te.every and te.at_start:
-            evaluate()
-    t_start = time.time() - elapsed
-    while iteration < tc.n_iterations:
-        t0 = time.time()
-        calls0, pos0 = evaluator.n_calls, evaluator.n_positions
-        samples, stats = play_iteration(evaluator, cfg, rng, calibrator)
-        new_positions = 0 if samples is None else len(samples[3])
-        if samples is not None:
-            buffer.add(*samples)
-        t_play = time.time() - t0
-        k = cfg.selfplay.resign_consecutive
-        for s in stats:
-            if not s["resign_allowed"]:
-                for side, values in s["values"].items():
-                    calibrator.add(trigger_level(values, k), s["lost"][side])
-        calibrator.update()
+    selfplay_net = best_net if cfg.gate.selfplay_best else net
+    evaluator = Evaluator(selfplay_net, device, cfg.device.amp)
+    nw = n_workers(cfg)
+    pool = WorkerPool(cfg, nw) if nw > 0 else None
+    matches = Matches(cfg, pool, device)
+    try:
+        if iteration == 0:
+            save_checkpoint(run / "checkpoints" / "iter_00000.pt", net, iteration=0)
+            if te.every and te.at_start:
+                evaluate()
+        t_start = time.time() - elapsed
+        while iteration < tc.n_iterations:
+            t0 = time.time()
+            samples, stats, nn_calls, nn_positions = play_iteration(
+                evaluator, cfg, rng, calibrator, pool, weights_bytes(selfplay_net) if pool else None, iteration)
+            new_positions = 0 if samples is None else len(samples[3])
+            if samples is not None:
+                buffer.add(*samples)
+            t_play = time.time() - t0
+            k = cfg.selfplay.resign_consecutive
+            for s in stats:
+                if not s["resign_allowed"]:
+                    for side, values in s["values"].items():
+                        calibrator.add(trigger_level(values, k), s["lost"][side])
+            calibrator.update()
 
-        losses = []
-        if buffer.size >= tc.min_buffer_size:
-            n_steps = tc.train_steps_per_iteration if tc.target_reuse <= 0 else \
-                int(np.clip(round(tc.target_reuse * new_positions / tc.batch_size), 1, tc.max_train_steps_per_iteration))
-            for _ in range(n_steps):
-                for group in opt.param_groups:
-                    group["lr"] = lr_at(tc, global_step)
-                planes, pi, pp, value = buffer.sample(tc.batch_size, rng)
-                target = dense_policy_target(pi, pp, cfg.model.n_moves)
-                m = train_step(net, opt, planes, target, value, device, tc.value_loss_weight)
-                global_step += 1
-                losses.append(m)
-                logger.write("steps", global_step, m | {"lr": opt.param_groups[0]["lr"], "iteration": iteration + 1},
-                             tb_prefix="train")
-        iteration += 1
-        t_train = time.time() - t0 - t_play
+            losses = []
+            if buffer.size >= tc.min_buffer_size:
+                # Each self-play position is sampled about target_reuse times; supervised positions are extra.
+                sp_share = 1.0 if sup is None else max(1.0 - sup.fraction(global_step), 0.05)
+                n_steps = tc.train_steps_per_iteration if tc.target_reuse <= 0 else int(np.clip(
+                    round(tc.target_reuse * new_positions / (tc.batch_size * sp_share)), 1,
+                    tc.max_train_steps_per_iteration))
+                for _ in range(n_steps):
+                    for group in opt.param_groups:
+                        group["lr"] = lr_at(tc, global_step)
+                    planes, target, value, groups = mixed_batch(buffer, sup, tc.batch_size, global_step, rng,
+                                                                cfg.model.n_moves)
+                    m = train_step(net, opt, planes, target, value, device, tc.value_loss_weight,
+                                   policy_loss=tc.policy_loss, anchor_net=anchor_net,
+                                   anchor_kl_weight=cfg.anchor.kl_weight,
+                                   anchor_kl_direction=cfg.anchor.kl_direction,
+                                   anchor_value_weight=cfg.anchor.value_weight, groups=groups, amp=cfg.device.amp)
+                    if sup is not None:
+                        m["supervised_fraction"] = float(groups["supervised"].mean())
+                    global_step += 1
+                    losses.append(m)
+                    logger.write("steps", global_step, m | {"lr": opt.param_groups[0]["lr"], "iteration": iteration + 1},
+                                 tb_prefix="train")
+            iteration += 1
+            t_train = time.time() - t0 - t_play
 
-        plies = sum(s["plies"] for s in stats)
-        entry = {
-            "iteration": iteration, "global_step": global_step,
-            "timing/play_sec": t_play, "timing/train_sec": t_train,
-            "timing/elapsed_hours": (time.time() - t_start) / 3600, "train_mean/lr": lr_at(tc, global_step),
-            "timing/selfplay_sec_per_move": t_play / max(plies, 1),
-            "timing/selfplay_moves_per_sec": plies / max(t_play, 1e-9),
-            "timing/nn_positions_per_sec": (evaluator.n_positions - pos0) / max(t_play, 1e-9),
-            "timing/mean_nn_batch": (evaluator.n_positions - pos0) / max(evaluator.n_calls - calls0, 1),
-            "buffer/new_positions": new_positions, "buffer/size": buffer.size,
-            "buffer/total_positions": buffer.total_added, "buffer/train_steps": len(losses),
-            "buffer/reuse": len(losses) * tc.batch_size / max(new_positions, 1),
-        } | selfplay_metrics(stats, calibrator)
-        if losses:
-            entry |= {f"train_mean/{k}": _mean([l[k] for l in losses]) for k in losses[0]}
-        logger.write("log", iteration, entry)
-        print(f"iter {iteration}: {len(stats)} games, {new_positions} positions, {len(losses)} steps, "
-              f"loss {entry.get('train_mean/loss', float('nan')):.3f}, play {t_play:.0f}s, train {t_train:.0f}s")
+            plies = sum(s["plies"] for s in stats)
+            entry = {
+                "iteration": iteration, "global_step": global_step,
+                "timing/play_sec": t_play, "timing/train_sec": t_train,
+                "timing/elapsed_hours": (time.time() - t_start) / 3600, "train_mean/lr": lr_at(tc, global_step),
+                "timing/selfplay_sec_per_move": t_play / max(plies, 1),
+                "timing/selfplay_moves_per_sec": plies / max(t_play, 1e-9),
+                "timing/nn_positions_per_sec": nn_positions / max(t_play, 1e-9),
+                "timing/mean_nn_batch": nn_positions / max(nn_calls, 1),
+                "buffer/new_positions": new_positions, "buffer/size": buffer.size,
+                "buffer/total_positions": buffer.total_added, "buffer/train_steps": len(losses),
+                "buffer/reuse": len(losses) * tc.batch_size / max(new_positions, 1),
+            } | selfplay_metrics(stats, calibrator)
+            if losses:
+                keys = sorted({k for l in losses for k in l})
+                entry |= {f"train_mean/{k}": _mean([l[k] for l in losses if k in l]) for k in keys}
+            logger.write("log", iteration, entry)
+            print(f"iter {iteration}: {len(stats)} games, {new_positions} positions, {len(losses)} steps, "
+                  f"loss {entry.get('train_mean/loss', float('nan')):.3f}, play {t_play:.0f}s, train {t_train:.0f}s")
 
-        out_of_time = tc.time_limit_hours and time.time() - t_start > tc.time_limit_hours * 3600
-        if iteration % tc.snapshot_every == 0:
-            save_checkpoint(run / "checkpoints" / f"iter_{iteration:05d}.pt", net, iteration=iteration)
-        if best_net is not None and iteration % cfg.gate.every == 0:
-            gate()   # before the evaluation, so it rates the best net including this promotion
-        if te.every and iteration % te.every == 0:
-            evaluate()
-        if iteration % tc.checkpoint_every == 0 or out_of_time:
-            checkpoint()
-        if out_of_time:
-            print(f"Time limit reached after iteration {iteration}")
-            break
-    logger.close()
+            out_of_time = tc.time_limit_hours and time.time() - t_start > tc.time_limit_hours * 3600
+            if iteration % tc.snapshot_every == 0:
+                save_checkpoint(run / "checkpoints" / f"iter_{iteration:05d}.pt", net, iteration=iteration)
+            if best_net is not None and iteration % cfg.gate.every == 0:
+                gate()   # before the evaluation, so it rates the best net including this promotion
+            if te.every and iteration % te.every == 0:
+                evaluate()
+            if iteration % tc.checkpoint_every == 0 or out_of_time:
+                checkpoint()
+            if out_of_time:
+                print(f"Time limit reached after iteration {iteration}")
+                break
+    finally:
+        if pool is not None:
+            pool.close()
+        logger.close()
 
 
 if __name__ == "__main__":

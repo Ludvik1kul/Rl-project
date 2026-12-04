@@ -31,7 +31,7 @@ class AgentPlayer:
         else:
             net = ChessNet(cfg.model)
             load_checkpoint(net_or_path, net, map_location=device)
-        self.evaluator = Evaluator(net, device)
+        self.evaluator = Evaluator(net, device, cfg.device.amp)
         self.cfg, self.sims = cfg, sims
         self.rng = np.random.default_rng(0)
         self.search_time, self.n_moves = 0.0, 0

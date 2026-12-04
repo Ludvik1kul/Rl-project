@@ -21,7 +21,7 @@ import torch
 from tqdm import tqdm
 
 from chess_env.encoding import encode_board, encode_move, outcome_value
-from config import Config
+from config import Config, apply_overrides
 from evaluate import AgentPlayer, StockfishPlayer, elo_estimate, play_match
 from model import ChessNet, get_device, save_checkpoint
 from training.logger import RunLogger
@@ -282,15 +282,6 @@ def evaluate(net, planes, moves, sf_moves, value, ix, device, bs=2048):
     metrics = {"policy_loss": ce / n, "move_acc": human / n, "sf_move_acc": sf / n, "value_mse": se / n,
                "value_mae": ae / n, "value_mse_const": value[ix].var()}
     return {k: round(float(v), 4) for k, v in metrics.items()}
-
-
-def apply_overrides(cfg: Config, args):
-    for arg in args:
-        key, val = arg.split("=", 1)
-        section, field = key.split(".")
-        obj = getattr(cfg, section)
-        setattr(obj, field, type(getattr(obj, field))(val))
-        print(f"{key} = {getattr(obj, field)!r}")
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@ Edit the defaults below, or build a modified copy in a script, e.g.
     cfg = Config()
     cfg.mcts.n_simulations = 64
 """
+import ast
+import json
 import platform
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # project root (parent of code/)
@@ -58,6 +60,23 @@ class ModelConfig:
 class DeviceConfig:
     device: str = "auto"         # "auto" (xpu -> cuda -> mps -> cpu), "xpu", "cuda", "mps", "cpu"
     torch_threads: int = 4       # intra-op threads on CPU
+    # Mixed precision for network forward passes (training and inference): "off" or "bf16".
+    # bf16 needs no loss scaling; worthwhile on A100/H100/L4, not on CPU.
+    amp: str = "off"
+    tf32: bool = True            # allow TF32 matmuls / convolutions on Ampere+ CUDA GPUs
+    deterministic: bool = False  # cudnn deterministic kernels (slower; GPU results then repeat exactly)
+
+
+@dataclass
+class ParallelConfig:
+    """Self-play and evaluation matches in worker processes (train_selfplay.py).
+
+    The search is Python on the CPU, so one process leaves a GPU mostly idle. Each worker runs its own share
+    of the games with its own copy of the net on the same GPU. Work is split deterministically: worker k
+    always gets the k-th share and the seed [train.seed, iteration, k, ...], so a run repeats given the seed.
+    """
+    n_workers: int = 0           # 0 = everything in the training process (as before); -1 = cpu_count - 1
+    worker_threads: int = 1      # torch CPU threads per worker
 
 
 @dataclass
@@ -119,6 +138,11 @@ class TrainConfig:
     lr_gamma: float = 0.1
     weight_decay: float = 1e-4
     value_loss_weight: float = 1.0
+    # Policy loss against the search target pi':
+    #   "ce"  cross-entropy  -sum pi' log p
+    #   "kl"  KL(pi' || p) = ce - H(pi'). Same gradient as "ce"; the reported loss is 0 at a perfect fit, so it
+    #         is comparable across positions and over training (the target entropy no longer hides in it).
+    policy_loss: str = "ce"
     buffer_size: int = 300_000   # positions in replay buffer
     min_buffer_size: int = 10_000
     # Train steps per iteration = target_reuse * new_positions / batch_size, so each position is
@@ -202,6 +226,39 @@ class GateConfig:
 
 
 @dataclass
+class AnchorConfig:
+    """Keeps the training net close to an anchor net while it trains (train_selfplay.py).
+
+    Loss += kl_weight * KL between the training net's and the anchor's policies
+          + value_weight * (v_net - v_anchor)^2.
+    With target "best" the anchor is the gated best net: a rejected candidate keeps training, but cannot drift
+    far from the net it has to beat, so its updates stay usable for the next gate; on promotion the anchor
+    moves with it. "warmstart" anchors to the supervised weights for the whole run.
+    """
+    target: str = "none"         # "none", "best" (needs gate.every > 0), "warmstart"
+    kl_weight: float = 0.0       # beta; 0 = no policy anchoring
+    # "reverse": KL(p_net || p_anchor), mode-seeking (RLHF / PPO-penalty default)
+    # "forward": KL(p_anchor || p_net), mass-covering (distillation)
+    kl_direction: str = "reverse"
+    value_weight: float = 0.0    # 0 = no value anchoring
+
+
+@dataclass
+class SupervisedMixConfig:
+    """Mixes supervised warm-start positions (paths.warmstart_dataset) into every self-play training batch.
+
+    Only the warm start's training split is used (same game-level split and seed as warmstart.py), so its
+    validation split stays held out; it is evaluated at every train_eval to measure drift from human play.
+    """
+    fraction: float = 0.0        # share of each batch from the supervised data at step 0 (0 = off)
+    final_fraction: float = 0.0  # share after decay_steps (linear decay); unused if decay_steps = 0
+    decay_steps: int = 0         # 0 = constant `fraction`
+    policy_target: str = "human"     # "human" (move played) or "stockfish" (Stockfish's best move)
+    sf_value_weight: float = 1.0     # value target = w * Stockfish value + (1 - w) * game result
+    val_positions: int = 20_000      # held-out positions evaluated at each train_eval (0 = off)
+
+
+@dataclass
 class Config:
     paths: PathConfig = field(default_factory=PathConfig)
     download: DownloadConfig = field(default_factory=DownloadConfig)
@@ -214,8 +271,68 @@ class Config:
     eval: EvalConfig = field(default_factory=EvalConfig)
     train_eval: TrainEvalConfig = field(default_factory=TrainEvalConfig)
     gate: GateConfig = field(default_factory=GateConfig)
+    parallel: ParallelConfig = field(default_factory=ParallelConfig)
+    anchor: AnchorConfig = field(default_factory=AnchorConfig)
+    supervised: SupervisedMixConfig = field(default_factory=SupervisedMixConfig)
     run_name: str = "v2"         # v2: scalar tanh value head, Stockfish-labelled warm start
 
     @property
     def run_dir(self) -> Path:
         return self.paths.runs_dir / self.run_name
+
+    def to_dict(self) -> dict:
+        """Plain JSON-able dict (paths as strings, tuples as lists)."""
+        return json.loads(json.dumps(asdict(self), default=str))
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Config":
+        """Inverse of to_dict; unknown keys are an error, missing keys keep their defaults."""
+        cfg = cls()
+        for section, values in d.items():
+            if not isinstance(values, dict):
+                setattr(cfg, section, values)
+                continue
+            obj = getattr(cfg, section)
+            for k, v in values.items():
+                if not hasattr(obj, k):
+                    raise KeyError(f"unknown config field {section}.{k}")
+                setattr(obj, k, _like(getattr(obj, k), v))
+        return cfg
+
+    @classmethod
+    def load(cls, path) -> "Config":
+        return cls.from_dict(json.loads(Path(path).read_text()))
+
+    def save(self, path):
+        Path(path).write_text(json.dumps(self.to_dict(), indent=2))
+
+
+def _like(old, new):
+    """Converts `new` (from JSON or the command line) to the type of the current value `old`."""
+    if isinstance(new, str) and not isinstance(old, (str, Path)):
+        new = ast.literal_eval(new)          # "1e-4" -> 0.0001, "(1, 2)" -> (1, 2), "False" -> False
+    if isinstance(old, Path):
+        return Path(new)
+    if isinstance(old, tuple):
+        return tuple(new)
+    if isinstance(old, bool):
+        return bool(new)
+    if isinstance(old, float) and isinstance(new, int):
+        return float(new)
+    return new
+
+
+def apply_overrides(cfg: Config, args):
+    """Applies "section.field=value" strings, e.g. train.lr=1e-4 or train.lr_milestones=(1000,2000)."""
+    for arg in args:
+        key, val = arg.split("=", 1)
+        if "." not in key:
+            setattr(cfg, key, val)
+            print(f"{key} = {val!r}")
+            continue
+        section, name = key.split(".", 1)
+        obj = getattr(cfg, section)
+        if not hasattr(obj, name):
+            raise KeyError(f"unknown config field {key}")
+        setattr(obj, name, _like(getattr(obj, name), val))
+        print(f"{key} = {getattr(obj, name)!r}")

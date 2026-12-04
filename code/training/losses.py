@@ -3,6 +3,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from model import autocast
+
 
 def dense_policy_target(pol_idx: np.ndarray, pol_p: np.ndarray, n_moves: int) -> torch.Tensor:
     target = torch.zeros(len(pol_idx), n_moves)
@@ -13,29 +15,77 @@ def dense_policy_target(pol_idx: np.ndarray, pol_p: np.ndarray, n_moves: int) ->
     return target
 
 
-def train_step(net, optimizer, planes, policy_target, value_target, device, value_weight=1.0):
+def one_hot_target(moves: np.ndarray, n_moves: int) -> torch.Tensor:
+    target = torch.zeros(len(moves), n_moves)
+    target[torch.arange(len(moves)), torch.from_numpy(moves.astype(np.int64))] = 1.0
+    return target
+
+
+def kl_divergence(logp: torch.Tensor, logq: torch.Tensor) -> torch.Tensor:
+    """Per-sample KL(p || q) from log-probabilities (B, n_moves)."""
+    return (logp.exp() * (logp - logq)).sum(-1)
+
+
+def train_step(net, optimizer, planes, policy_target, value_target, device, value_weight=1.0,
+               policy_loss="ce", anchor_net=None, anchor_kl_weight=0.0, anchor_kl_direction="reverse",
+               anchor_value_weight=0.0, groups=None, amp="off"):
     """policy_target: dense distribution (B, n_moves) or move indices (B,); value_target: (B,) in [-1, 1].
 
-    Loss = policy cross-entropy + value_weight * mean squared value error (AlphaZero)."""
+    Loss = policy loss + value_weight * mean squared value error (AlphaZero), where the policy loss is the
+    cross-entropy ("ce") or KL(target || net) ("kl"; same gradient, the target entropy is subtracted).
+    With an anchor_net (in eval mode, no gradient):
+        + anchor_kl_weight * KL(net || anchor) ("reverse") or KL(anchor || net) ("forward")
+        + anchor_value_weight * (v_net - v_anchor)^2
+    groups: optional {name: bool mask (B,)}; per-group policy / value losses are reported as <loss>_<name>.
+    """
     net.train()
     x = torch.as_tensor(planes, device=device)
-    logits, value = net(x)
+    with autocast(x.device, amp):
+        logits, value = net(x)
+    logits, value = logits.float(), value.float()
     logp = F.log_softmax(logits, dim=-1)
     pt = torch.as_tensor(policy_target, device=device)
     if pt.dim() == 1:
-        policy_loss = F.nll_loss(logp, pt.long())
-    else:
-        policy_loss = -(pt * logp).sum(-1).mean()
+        pt = F.one_hot(pt.long(), logits.shape[-1]).float()
+    # per-sample policy loss; xlogy gives 0 * log 0 = 0 for the target entropy
+    pol = -(pt * logp).sum(-1)
+    if policy_loss == "kl":
+        pol = pol + torch.special.xlogy(pt, pt).sum(-1)
+    elif policy_loss != "ce":
+        raise ValueError(f"unknown policy_loss {policy_loss!r}")
     vt = torch.as_tensor(value_target, device=device, dtype=torch.float32)
-    value_loss = F.mse_loss(value, vt)
-    loss = policy_loss + value_weight * value_loss
+    val = (value - vt) ** 2
+    policy_loss_v, value_loss_v = pol.mean(), val.mean()
+    loss = policy_loss_v + value_weight * value_loss_v
+
+    metrics = {}
+    if anchor_net is not None:
+        anchor_net.eval()
+        with torch.no_grad(), autocast(x.device, amp):
+            a_logits, a_value = anchor_net(x)
+        a_logp = F.log_softmax(a_logits.float(), dim=-1)
+        if anchor_kl_direction == "reverse":
+            kl = kl_divergence(logp, a_logp).mean()
+        elif anchor_kl_direction == "forward":
+            kl = kl_divergence(a_logp, logp).mean()
+        else:
+            raise ValueError(f"unknown anchor_kl_direction {anchor_kl_direction!r}")
+        anchor_value = F.mse_loss(value, a_value.float())
+        loss = loss + anchor_kl_weight * kl + anchor_value_weight * anchor_value
+        metrics |= {"anchor_kl": kl.item(), "anchor_value_mse": anchor_value.item()}
+
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(net.parameters(), float("inf"))  # measure only
     optimizer.step()
     with torch.no_grad():
-        target = pt.long() if pt.dim() == 1 else pt.argmax(-1)
-        policy_acc = (logits.argmax(-1) == target).float().mean()
-        value_mae = (value - vt).abs().mean()
-    return {"loss": loss.item(), "policy_loss": policy_loss.item(), "value_loss": value_loss.item(),
-            "grad_norm": grad_norm.item(), "policy_acc": policy_acc.item(), "value_mae": value_mae.item()}
+        policy_acc = (logits.argmax(-1) == pt.argmax(-1)).float()
+        value_mae = (value - vt).abs()
+        for name, mask in (groups or {}).items():
+            m = torch.as_tensor(mask, device=device)
+            if m.any():
+                metrics |= {f"policy_loss_{name}": pol[m].mean().item(), f"value_loss_{name}": val[m].mean().item(),
+                            f"policy_acc_{name}": policy_acc[m].mean().item()}
+    return {"loss": loss.item(), "policy_loss": policy_loss_v.item(), "value_loss": value_loss_v.item(),
+            "grad_norm": grad_norm.item(), "policy_acc": policy_acc.mean().item(),
+            "value_mae": value_mae.mean().item()} | metrics

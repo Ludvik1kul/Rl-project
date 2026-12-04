@@ -50,6 +50,23 @@ test runs change fields on a copy.
    the opponent is set to the previous estimate. With gating on, the Stockfish match rates the best net
    (after that iteration's gate); the match against the previous snapshot is still the training net's.
 
+8. **Against drift, and for one big GPU** (all optional, used by the `anchor64` run in `long_run.py`):
+   - **KL policy loss** (`train.policy_loss = "kl"`): KL(π′ ‖ p) instead of cross-entropy. The gradient
+     is the same, but the loss is 0 at a perfect fit, so it is comparable across positions and over time.
+   - **Anchoring** (`AnchorConfig`): loss += β·KL(p_net ‖ p_anchor) (or the forward KL) + optional
+     value MSE to the anchor. With `target = "best"` the anchor is the gated best net. A rejected
+     candidate keeps training but stays close to the net it has to beat, so its updates remain usable for
+     the next gate. `"warmstart"` anchors to the supervised weights for the whole run.
+   - **Supervised mix** (`SupervisedMixConfig`): a share of every batch (constant, or decaying linearly)
+     comes from the warm start's training split. The held-out validation split is scored at every
+     evaluation (`supervised_val/*` in eval.jsonl), which measures drift away from strong human play.
+     Train steps are scaled so each self-play position is still sampled about `target_reuse` times.
+   - **Worker processes** (`ParallelConfig`, `training/parallel.py`): self-play, gate and Stockfish
+     matches are split over `n_workers` processes, each with its own copy of the net on the same GPU.
+     The search is Python on the CPU, so throughput scales with the CPU count. Worker k always gets the
+     k-th share and the seed [seed, iteration, k], so a run is repeatable from its seed.
+   - **bf16 / TF32** (`DeviceConfig.amp`, `tf32`) for forward passes on Ampere and newer GPUs.
+
 ## Layout
 | File | Purpose |
 |---|---|
@@ -60,14 +77,19 @@ test runs change fields on a copy.
 | `training/selfplay.py` | Self-play games sharing one batch; Gumbel noise every move; optional opening exploration, playout-cap randomisation and resignation |
 | `training/resign.py` | Resignation threshold calibrated on no-resign games (≤ 5% false positives, AlphaGo Zero); starts suspended and stays suspended while no threshold is safe |
 | `training/replay_buffer.py` | Compact ring buffer (uint8 planes, top-128 sparse policy targets, float16 values) |
-| `training/losses.py` | One training step: policy cross-entropy + value MSE |
+| `training/losses.py` | One training step: policy cross-entropy or KL + value MSE, optional anchor KL / value terms, per-group (self-play / supervised) losses |
+| `training/supervised.py` | Warm-start positions for mixing into self-play batches, and held-out drift metrics |
+| `training/parallel.py` | Worker-process pool for self-play and matches (deterministic split and seeds) |
+| `training/repro.py` | Writes `config.json` and `run_info.jsonl` (git commit, versions, GPU, input file hashes) |
 | `training/logger.py` | JSONL + TensorBoard logging (per step, per iteration, per evaluation) |
 | `download.py` | Downloads Stockfish and Lichess Elite PGNs |
 | `warmstart.py` | `build`: sample positions and label them with Stockfish; `train`: supervised warm start |
 | `train_selfplay.py` | Main loop: self-play → buffer → train → gate (`best.pt`) → checkpoint → periodic Elo evaluation (exactly resumable) |
 | `evaluate.py` | Parallel, colour-paired matches vs. Stockfish or checkpoints; Elo with 95% CI; move timing |
 | `benchmark.py` | CPU vs. GPU throughput (inference, self-play, training) |
-| `tests/` | Encoding, search (visit schedule, Q mapping, mate-in-one), resignation, self-play, paired match, train-loop resume |
+| `long_run.py` | Supervised multi-day runs (`sp64`, `scratch64`, `anchor64`) with restart on crash; `--set` overrides, `--config` reproduction |
+| `colab_anchor64.ipynb` | Runs `anchor64` on one Colab A100, with everything stored on Google Drive |
+| `tests/` | Encoding, search (visit schedule, Q mapping, mate-in-one), resignation, self-play, paired match, train-loop resume, KL / anchor losses, supervised mix, worker pool, config round trip |
 
 ## Workflow (run from `code/`)
 ```
@@ -99,6 +121,15 @@ Each run directory `runs/<run_name>/` gets:
 - `gate.jsonl`: every `GateConfig.every` iterations: training net vs best net (W/D/L, score, promoted,
   iteration of the current best, acceptance rate so far)
 - `tensorboard/`: the same numbers. Start with `tensorboard --logdir runs` and open http://localhost:6006.
+- `config.json`: the full config of the first start; a restart with a different config also writes
+  `config_<time>.json`. `latest.pt` stores the config too.
+- `run_info.jsonl`: one line per (re)start, with the git commit and branch, a dirty flag (the diff is
+  saved as `git_diff_<time>.patch`), the Python / torch / CUDA versions, the GPU, the seed, and the
+  SHA-256 of `warmstart.pt` and the supervised dataset.
+
+To reproduce a run: check out its commit, then run `python long_run.py --config <run>/config.json`.
+Every random choice follows from `train.seed`. The exception is GPU floating-point nondeterminism; set
+`device.deterministic=True` for exact repeats, at some speed cost.
 
 The warm start logs the same way to `runs/<run_name>/warmstart_logs/`: every gradient step, validation
 metrics per epoch, and a match against Stockfish after each epoch (`WarmStartConfig.eval_*`: 30 games vs.
