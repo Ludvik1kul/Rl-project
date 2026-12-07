@@ -194,3 +194,25 @@ def test_resume_robust_rng_truncates_logs_and_guards_fresh_start(tmp_path):
     (run / "latest.pt").rename(run / "latest.pt.bak")
     with pytest.raises(RuntimeError, match="no latest.pt"):
         train_selfplay.main(cfg)
+
+
+def test_repair_run_undoes_accidental_fresh_start(tmp_path):
+    """The Colab situation of Dec 2026: old run (iterations 1-3), latest.pt renamed, fresh start appended."""
+    import repair_run
+    run = tmp_path / "r"
+    (run / "tensorboard").mkdir(parents=True)
+    lines = lambda pairs: "".join(json.dumps({"step": s, "time": t}) + "\n" for s, t in pairs)
+    (run / "log.jsonl").write_text(lines([(1, 100), (2, 200), (3, 300), (1, 1000), (2, 1100)]))
+    (run / "steps.jsonl").write_text(lines([(5, 100), (10, 300), (3, 1000)]))
+    (run / "gate.jsonl").write_text(lines([(2, 200)]))
+    for t in (50, 950):   # old run's and fresh start's event files
+        (run / "tensorboard" / f"events.out.tfevents.{t}.host.1.0").write_text("x")
+    (run / "latest.pt.bak").write_text("ckpt")
+    p = repair_run.plan(run)
+    assert p["cuts"] == {"steps": (2, 3), "log": (3, 5), "gate": (1, 1)} and p["restore"]
+    assert [f.name.split(".")[3] for f in p["tb_remove"]] == ["950"]
+    repair_run.apply(run, p)
+    assert [json.loads(l)["step"] for l in (run / "log.jsonl").read_text().splitlines()] == [1, 2, 3]
+    assert (run / "latest.pt").exists() and not (run / "latest.pt.bak").exists()
+    assert [f.name for f in (run / "tensorboard").iterdir()] == ["events.out.tfevents.50.host.1.0"]
+    assert not any(c < n for c, n in repair_run.plan(run)["cuts"].values())   # idempotent
