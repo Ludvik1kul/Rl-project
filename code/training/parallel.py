@@ -25,6 +25,14 @@ def n_workers(cfg: Config) -> int:
     return max((os.cpu_count() or 2) - 1, 1) if n < 0 else n
 
 
+def resolve_worker_device(cfg: Config, main_device) -> str:
+    """ParallelConfig.worker_device; "auto" = the training device type, or "cpu" when training on a TPU."""
+    wd = cfg.parallel.worker_device
+    if wd != "auto":
+        return wd
+    return "cpu" if main_device.type == "xla" else main_device.type
+
+
 def weights_bytes(net) -> bytes:
     buf = io.BytesIO()
     torch.save({k: v.detach().cpu() for k, v in net.state_dict().items()}, buf)
@@ -79,9 +87,10 @@ def split_games(n_games: int, k: int):
     return shares
 
 
-def _worker_main(wid: int, cfg: Config, tasks, results):
+def _worker_main(wid: int, cfg: Config, device_name: str, tasks, results):
     from model import ChessNet, Evaluator, get_device
     from training.selfplay import play_games
+    cfg.device.device = device_name   # never "auto": a worker must not try to open the TPU
     device = get_device(cfg.device, threads=cfg.parallel.worker_threads)
     net = ChessNet(cfg.model).to(device)
     while True:
@@ -107,17 +116,17 @@ def _worker_main(wid: int, cfg: Config, tasks, results):
 
 
 class WorkerPool:
-    def __init__(self, cfg: Config, n: int):
+    def __init__(self, cfg: Config, n: int, device_name: str = "cpu"):
         ctx = mp.get_context("spawn")   # CUDA cannot be used in forked children
         self.n = n
         self.results = ctx.Queue()
         self.tasks = [ctx.Queue() for _ in range(n)]
-        self.procs = [ctx.Process(target=_worker_main, args=(k, cfg, self.tasks[k], self.results), daemon=True)
+        self.procs = [ctx.Process(target=_worker_main, args=(k, cfg, device_name, self.tasks[k], self.results), daemon=True)
                       for k in range(n)]
         for p in self.procs:
             p.start()
         self._tid = 0
-        print(f"Started {n} worker processes")
+        print(f"Started {n} worker processes on {device_name}")
 
     def _run(self, kind: str, per_worker_args: list):
         """Sends per_worker_args[k] (None = no task) to worker k; returns results in worker order."""

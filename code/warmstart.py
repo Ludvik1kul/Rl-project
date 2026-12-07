@@ -260,7 +260,7 @@ def match_stockfish(cfg: Config, net, device, rng):
             "match_sec": time.time() - t0}
 
 
-@torch.inference_mode()  # no autograd graph: faster, less memory, no accidental training
+@torch.no_grad()  # no autograd graph: faster, less memory, no accidental training (inference_mode: not on XLA)
 def evaluate(net, planes, moves, sf_moves, value, ix, device, bs=2048):
     """Validation metrics, averaged per position: policy cross-entropy against the human move, value MSE
     (the same losses as train_step), move accuracy for the human and the Stockfish move, value MAE, and

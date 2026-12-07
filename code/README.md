@@ -66,13 +66,17 @@ test runs change fields on a copy.
      The search is Python on the CPU, so throughput scales with the CPU count. Worker k always gets the
      k-th share and the seed [seed, iteration, k], so a run is repeatable from its seed.
    - **bf16 / TF32** (`DeviceConfig.amp`, `tf32`) for forward passes on Ampere and newer GPUs.
+   - **TPU** (`device = "auto"` or `"tpu"`, needs `torch_xla`): the training process uses the TPU, and
+     the workers run on the host's CPU cores, since only one process can hold a TPU
+     (`ParallelConfig.worker_device`). On XLA, inference batches are padded to powers of two and each
+     training step is one compiled graph with fixed shapes, so graphs compile only a few times.
 
 ## Layout
 | File | Purpose |
 |---|---|
 | `config.py` | All parameters: paths, model, MCTS, self-play, training, warm start, evaluation, gating |
 | `chess_env/encoding.py` | 20-plane board encoding, 4168-move policy index, game result as a value (side-to-move perspective) |
-| `model.py` | `ChessNet` (residual tower, policy head, tanh value head), batched `Evaluator`, device auto-detection (xpu → cuda → mps → cpu), checkpoints |
+| `model.py` | `ChessNet` (residual tower, policy head, tanh value head), batched `Evaluator`, device auto-detection (tpu → xpu → cuda → mps → cpu), checkpoints |
 | `mcts/gumbel.py` | Gumbel AlphaZero search as Python generators; `run_batched` batches leaf evaluations across searches |
 | `training/selfplay.py` | Self-play games sharing one batch; Gumbel noise every move; optional opening exploration, playout-cap randomisation and resignation |
 | `training/resign.py` | Resignation threshold calibrated on no-resign games (≤ 5% false positives, AlphaGo Zero); starts suspended and stays suspended while no threshold is safe |

@@ -216,3 +216,33 @@ def test_repair_run_undoes_accidental_fresh_start(tmp_path):
     assert (run / "latest.pt").exists() and not (run / "latest.pt.bak").exists()
     assert [f.name for f in (run / "tensorboard").iterdir()] == ["events.out.tfevents.50.host.1.0"]
     assert not any(c < n for c, n in repair_run.plan(run)["cuts"].values())   # idempotent
+
+
+def test_tpu_helpers_without_tpu(tmp_path, monkeypatch):
+    """TPU paths that can be checked without a TPU: detection falls back, padding to powers of two gives the
+    same outputs, workers never get the TPU, checkpoints save to and load from the CPU for an XLA target."""
+    import model
+    from training.parallel import resolve_worker_device
+    cfg = _tiny_cfg()
+    if __import__("importlib").util.find_spec("torch_xla") is None:
+        assert model.tpu_device() is None
+    assert [model.padded_size(n) for n in (1, 8, 9, 64, 65)] == [8, 8, 16, 64, 128]
+    net = ChessNet(cfg.model)
+    x = np.random.default_rng(0).random((5, 20, 8, 8)).astype(np.float32)
+    plain = model.Evaluator(net, torch.device("cpu"))(x)
+    monkeypatch.setattr(model, "is_xla", lambda d: True)    # take the padded (TPU) path on the CPU
+    monkeypatch.setattr(model, "sync", lambda d: None)
+    padded = model.Evaluator(net, torch.device("cpu"))(x)
+    assert padded[0].shape == plain[0].shape and np.allclose(padded[0], plain[0], atol=1e-5)
+    monkeypatch.undo()
+    assert resolve_worker_device(cfg, torch.device("xla")) == "cpu"
+    assert resolve_worker_device(cfg, torch.device("cuda")) == "cuda"
+    cfg.parallel.worker_device = "cpu"
+    assert resolve_worker_device(cfg, torch.device("cuda")) == "cpu"
+    opt = torch.optim.AdamW(net.parameters())
+    train_step(net, opt, x, np.ones(5, dtype=np.int64), np.zeros(5, dtype=np.float32), torch.device("cpu"))
+    model.save_checkpoint(tmp_path / "c.pt", net, opt, extra={"t": torch.ones(2)})
+    other = ChessNet(cfg.model)
+    model.load_checkpoint(tmp_path / "c.pt", other, torch.optim.AdamW(other.parameters()),
+                          map_location=torch.device("xla"))   # mapped to the CPU instead
+    assert all(torch.equal(a, b) for a, b in zip(net.state_dict().values(), other.state_dict().values()))

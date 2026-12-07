@@ -3,7 +3,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from model import autocast
+from model import autocast, sync
 
 
 def dense_policy_target(pol_idx: np.ndarray, pol_p: np.ndarray, n_moves: int) -> torch.Tensor:
@@ -58,7 +58,7 @@ def train_step(net, optimizer, planes, policy_target, value_target, device, valu
     policy_loss_v, value_loss_v = pol.mean(), val.mean()
     loss = policy_loss_v + value_weight * value_loss_v
 
-    metrics = {}
+    metrics = {}   # 0-dim tensors; copied to the host together at the end (one transfer, one XLA step)
     if anchor_net is not None:
         anchor_net.eval()
         with torch.no_grad(), autocast(x.device, amp):
@@ -72,20 +72,24 @@ def train_step(net, optimizer, planes, policy_target, value_target, device, valu
             raise ValueError(f"unknown anchor_kl_direction {anchor_kl_direction!r}")
         anchor_value = F.mse_loss(value, a_value.float())
         loss = loss + anchor_kl_weight * kl + anchor_value_weight * anchor_value
-        metrics |= {"anchor_kl": kl.item(), "anchor_value_mse": anchor_value.item()}
+        metrics |= {"anchor_kl": kl, "anchor_value_mse": anchor_value}
 
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(net.parameters(), float("inf"))  # measure only
-    optimizer.step()
     with torch.no_grad():
         policy_acc = (logits.argmax(-1) == pt.argmax(-1)).float()
-        value_mae = (value - vt).abs()
+        metrics |= {"loss": loss, "policy_loss": policy_loss_v, "value_loss": value_loss_v, "grad_norm": grad_norm,
+                    "policy_acc": policy_acc.mean(), "value_mae": (value - vt).abs().mean()}
+        # per-group means as masked sums: fixed shapes (boolean indexing would recompile on XLA every step)
         for name, mask in (groups or {}).items():
-            m = torch.as_tensor(mask, device=device)
-            if m.any():
-                metrics |= {f"policy_loss_{name}": pol[m].mean().item(), f"value_loss_{name}": val[m].mean().item(),
-                            f"policy_acc_{name}": policy_acc[m].mean().item()}
-    return {"loss": loss.item(), "policy_loss": policy_loss_v.item(), "value_loss": value_loss_v.item(),
-            "grad_norm": grad_norm.item(), "policy_acc": policy_acc.mean().item(),
-            "value_mae": value_mae.mean().item()} | metrics
+            mask = np.asarray(mask)
+            if mask.any():
+                w = torch.as_tensor(mask, dtype=torch.float32, device=device) / float(mask.sum())
+                metrics |= {f"policy_loss_{name}": (pol * w).sum(), f"value_loss_{name}": (val * w).sum(),
+                            f"policy_acc_{name}": (policy_acc * w).sum()}
+    optimizer.step()
+    sync(x.device)
+    names = list(metrics)
+    values = torch.stack([metrics[k].detach().float().reshape(()) for k in names]).cpu().tolist()
+    return dict(zip(names, values))

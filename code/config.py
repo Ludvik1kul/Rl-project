@@ -58,11 +58,13 @@ class ModelConfig:
 
 @dataclass
 class DeviceConfig:
-    device: str = "auto"         # "auto" (xpu -> cuda -> mps -> cpu), "xpu", "cuda", "mps", "cpu"
+    # "auto" (tpu -> xpu -> cuda -> mps -> cpu, each smoke-tested), or "tpu", "xpu", "cuda", "mps", "cpu".
+    # TPU needs torch_xla (PyTorch/XLA); see colab_anchor64.ipynb.
+    device: str = "auto"
     torch_threads: int = 4       # intra-op threads on CPU
     # Mixed precision for network forward passes (training and inference): "off" or "bf16".
     # bf16 needs no loss scaling; worthwhile on A100/H100/L4, not on CPU.
-    amp: str = "off"
+    amp: str = "off"             # (on TPU ignored: its matrix units multiply in bf16 by default)
     tf32: bool = True            # allow TF32 matmuls / convolutions on Ampere+ CUDA GPUs
     deterministic: bool = False  # cudnn deterministic kernels (slower; GPU results then repeat exactly)
 
@@ -77,6 +79,10 @@ class ParallelConfig:
     """
     n_workers: int = 0           # 0 = everything in the training process (as before); -1 = cpu_count - 1
     worker_threads: int = 1      # torch CPU threads per worker
+    # Device of the workers' nets. "auto": the training device, except on a TPU, which only one process can
+    # hold: the training process keeps it and the workers run on the CPU (a TPU host has many cores, and the
+    # workers' small, varying batches suit the CPU better than XLA's compiled fixed shapes anyway).
+    worker_device: str = "auto"
 
 
 @dataclass

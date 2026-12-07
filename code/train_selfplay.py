@@ -32,7 +32,7 @@ from evaluate import AgentPlayer, elo_estimate, time_moves
 from model import ChessNet, Evaluator, get_device, load_checkpoint, save_checkpoint
 from training.logger import RunLogger
 from training.losses import train_step
-from training.parallel import WorkerPool, local_match, n_workers, weights_bytes
+from training.parallel import WorkerPool, local_match, n_workers, resolve_worker_device, weights_bytes
 from training.replay_buffer import ReplayBuffer
 from training.repro import record_start
 from training.resign import RESIGN_OFF, ResignCalibrator, trigger_level
@@ -239,6 +239,7 @@ def main(cfg: Config):
     torch.manual_seed(tc.seed)
 
     device = get_device(cfg.device)
+    print(f"Training device: {device}")
     net = ChessNet(cfg.model).to(device)
     opt = torch.optim.AdamW(net.parameters(), lr=tc.lr, weight_decay=tc.weight_decay)
     buffer = ReplayBuffer(tc.buffer_size)
@@ -338,7 +339,7 @@ def main(cfg: Config):
     selfplay_net = best_net if cfg.gate.selfplay_best else net
     evaluator = Evaluator(selfplay_net, device, cfg.device.amp)
     nw = n_workers(cfg)
-    pool = WorkerPool(cfg, nw) if nw > 0 else None
+    pool = WorkerPool(cfg, nw, resolve_worker_device(cfg, device)) if nw > 0 else None
     matches = Matches(cfg, pool, device)
     try:
         if iteration == 0:

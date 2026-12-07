@@ -45,11 +45,20 @@ def file_info(path: Path) -> dict:
 
 def environment() -> dict:
     cuda = torch.cuda.is_available()
-    return {
+    env = {
         "python": sys.version.split()[0], "platform": platform.platform(), "torch": torch.__version__,
         "numpy": np.__version__, "cuda": torch.version.cuda if cuda else None,
         "gpu": torch.cuda.get_device_name(0) if cuda else None, "cpu_count": os.cpu_count(),
     }
+    if "torch_xla" in sys.modules:   # imported only when a TPU was looked for
+        try:
+            import torch_xla
+            import torch_xla.runtime as xr
+            env |= {"torch_xla": torch_xla.__version__, "xla_device_type": xr.device_type(),
+                    "tpu_type": os.environ.get("TPU_ACCELERATOR_TYPE")}
+        except Exception as e:
+            env["torch_xla_error"] = str(e)
+    return env
 
 
 def record_start(cfg: Config, run: Path, iteration: int, inputs: dict):
