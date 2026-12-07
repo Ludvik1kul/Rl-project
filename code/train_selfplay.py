@@ -208,6 +208,11 @@ def _timing_boards(rng):
             yield b
 
 
+def _has_logs(run) -> bool:
+    return any((run / f"{name}.jsonl").exists() and (run / f"{name}.jsonl").stat().st_size > 0
+               for name in ("steps", "log", "eval", "gate"))
+
+
 def make_anchor(cfg: Config, run, net, best_net, device):
     """The anchor net of AnchorConfig (frozen, eval mode), or None."""
     target = cfg.anchor.target
@@ -246,13 +251,15 @@ def main(cfg: Config):
     elapsed = 0.0   # training-loop seconds over all restarts, for time_limit_hours
 
     if (run / "latest.pt").exists():
-        state = load_checkpoint(run / "latest.pt", net, opt, map_location=device)
+        # Loaded to CPU: load_state_dict copies weights and optimizer state onto the device, while the
+        # torch RNG state must stay a CPU ByteTensor (map_location=<gpu> would move it and break resuming).
+        state = load_checkpoint(run / "latest.pt", net, opt, map_location="cpu")
         iteration = state["iteration"]
         global_step = state.get("global_step", 0)
         elapsed = state.get("elapsed_sec", 0.0)
         if "rng" in state:
             rng.bit_generator.state = state["rng"]
-            torch.set_rng_state(state["torch_rng"])
+            torch.set_rng_state(torch.as_tensor(state["torch_rng"]).detach().to("cpu", torch.uint8))
         if "resign" in state:
             calibrator.load_state_dict(state["resign"])
         elo_state = state.get("elo", elo_state)
@@ -267,6 +274,10 @@ def main(cfg: Config):
             buffer.load(run / "buffer.npz")
         print(f"Resumed at iteration {iteration}, buffer {buffer.size}"
               + (f", best net from iteration {gate_state['best_iteration']}" if best_net is not None else ""))
+    elif _has_logs(run):
+        raise RuntimeError(
+            f"{run} has logs from an earlier run but no latest.pt. Restore latest.pt to resume it, or use a new "
+            "run name / runs directory to start over (a fresh start here would mix two runs in one set of logs).")
     elif (run / "warmstart.pt").exists():
         load_checkpoint(run / "warmstart.pt", net, map_location=device)
         print("Starting from warm-start weights")
@@ -318,7 +329,9 @@ def main(cfg: Config):
         print(f"[eval {iteration}] {entry['rated_net']} net elo {entry['elo']:.0f} [{entry['elo_lo']:.0f}, {entry['elo_hi']:.0f}] "
               f"vs SF {entry['opponent_elo']} W/D/L {entry['wins']}/{entry['draws']}/{entry['losses']}")
 
-    logger = RunLogger(run)
+    # On resume, log lines written after the checkpoint (by the crashed process) are dropped, since those
+    # iterations are played again.
+    logger = RunLogger(run, keep_until={"steps": global_step, "log": iteration, "eval": iteration, "gate": iteration})
     if cfg.gate.selfplay_best and best_net is None:
         raise ValueError("gate.selfplay_best needs gating on (gate.every > 0)")
     # best_net is updated in place on promotion, so this evaluator always plays the current best weights.

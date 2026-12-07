@@ -165,3 +165,32 @@ def test_parallel_anchored_supervised_run_resumes(tmp_path):
     train_selfplay.main(cfg)   # resumes
     assert len((run / "log.jsonl").read_text().splitlines()) == 3
     assert len((run / "run_info.jsonl").read_text().splitlines()) == 2
+
+
+def test_resume_robust_rng_truncates_logs_and_guards_fresh_start(tmp_path):
+    """Regression (Colab, Dec 2026): resuming on a GPU failed in torch.set_rng_state because the checkpoint was
+    loaded with map_location=<gpu>. Also: lines logged after the checkpoint are dropped on resume, and a run
+    directory with logs but no latest.pt refuses a fresh start."""
+    import train_selfplay
+    cfg = _tiny_cfg()
+    cfg.paths.runs_dir = tmp_path
+    cfg.selfplay.games_per_iteration = 4
+    cfg.train.min_buffer_size, cfg.train.batch_size = 1, 16
+    cfg.train.buffer_size, cfg.train.checkpoint_every, cfg.train.n_iterations = 500, 2, 3
+    cfg.train_eval.every = 0
+    train_selfplay.main(cfg)               # checkpoint at iteration 2; iteration 3 is logged but not saved
+    run = cfg.run_dir
+    assert len((run / "log.jsonl").read_text().splitlines()) == 3
+    state = torch.load(run / "latest.pt", weights_only=False)
+    assert state["iteration"] == 2
+    state["torch_rng"] = state["torch_rng"].to(torch.int64)   # not a ByteTensor: must still resume
+    torch.save(state, run / "latest.pt")
+    cfg.train.n_iterations = 4
+    train_selfplay.main(cfg)               # resumes at 2, replays 3, plays 4
+    its = [json.loads(x)["iteration"] for x in (run / "log.jsonl").read_text().splitlines()]
+    assert its == [1, 2, 3, 4]
+    steps = [json.loads(x)["step"] for x in (run / "steps.jsonl").read_text().splitlines()]
+    assert steps == sorted(steps) and len(steps) == len(set(steps))
+    (run / "latest.pt").rename(run / "latest.pt.bak")
+    with pytest.raises(RuntimeError, match="no latest.pt"):
+        train_selfplay.main(cfg)
